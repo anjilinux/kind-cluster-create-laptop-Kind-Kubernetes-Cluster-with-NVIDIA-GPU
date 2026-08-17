@@ -1,0 +1,1817 @@
+# Kind Kubernetes Cluster with NVIDIA GPU Support
+
+## 1. Purpose
+
+This document explains how to create a Kubernetes `kind` cluster with NVIDIA GPU support and how to troubleshoot the complete GPU stack.
+
+The final architecture is:
+
+```text
+Physical Host
+│
+├── NVIDIA GPU
+│   └── RTX 3050 6 GB
+│
+├── NVIDIA Driver
+│
+├── Docker
+│
+└── kind
+    │
+    ├── rag-lab-control-plane
+    │
+    ├── rag-lab-worker
+    │     └── NVIDIA GPU
+    │
+    └── rag-lab-worker2
+          └── NVIDIA GPU
+```
+
+Inside each GPU-enabled kind node:
+
+```text
+Kubernetes
+   │
+   ├── kubelet
+   │
+   ├── containerd
+   │
+   ├── NVIDIA Container Runtime
+   │
+   ├── NVIDIA Container Toolkit
+   │
+   └── NVIDIA Device Plugin
+           │
+           └── nvidia.com/gpu
+```
+
+The final expected result is:
+
+```text
+rag-lab-worker     → nvidia.com/gpu: 1
+rag-lab-worker2    → nvidia.com/gpu: 1
+```
+
+---
+
+# 2. Prerequisites
+
+Run these commands on the host.
+
+## 2.1 Check operating system
+
+```bash
+cat /etc/os-release
+uname -r
+```
+
+## 2.2 Check CPU and memory
+
+```bash
+lscpu
+free -h
+```
+
+## 2.3 Check NVIDIA GPU
+
+```bash
+nvidia-smi
+```
+
+Expected example:
+
+```text
+NVIDIA GeForce RTX 3050
+Driver Version: 595.84
+CUDA Version: 13.2
+Memory: 6144 MiB
+```
+
+If `nvidia-smi` does not work on the host, stop here.
+
+Kubernetes cannot fix a broken host NVIDIA driver.
+
+---
+
+# 3. Check Docker
+
+```bash
+docker version
+docker info
+```
+
+Test Docker GPU access:
+
+```bash
+docker run --rm --runtime=nvidia nvidia/cuda:12.9.1-base-ubuntu24.04 nvidia-smi
+```
+
+Expected:
+
+```text
+NVIDIA-SMI
+Driver Version
+CUDA Version
+NVIDIA GeForce RTX 3050
+```
+
+If this fails, troubleshoot Docker/NVIDIA before troubleshooting Kubernetes.
+
+---
+
+# 4. Check NVIDIA Container Toolkit
+
+```bash
+nvidia-container-runtime --version
+```
+
+Example:
+
+```text
+NVIDIA Container Runtime version 1.20.0
+```
+
+Check NVIDIA toolkit:
+
+```bash
+nvidia-ctk --version
+```
+
+Check CDI:
+
+```bash
+nvidia-ctk cdi list
+```
+
+Expected example:
+
+```text
+nvidia.com/gpu=0
+nvidia.com/gpu=GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
+nvidia.com/gpu=all
+```
+
+If CDI devices are missing:
+
+```bash
+sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml
+```
+
+Then:
+
+```bash
+nvidia-ctk cdi list
+```
+
+---
+
+# 5. Install/verify kind
+
+Check:
+
+```bash
+kind version
+```
+
+Check kubectl:
+
+```bash
+kubectl version --client
+```
+
+Check Docker:
+
+```bash
+docker version
+```
+
+All three are required.
+
+---
+
+# 6. Create the kind GPU node image
+
+The important point with kind is that the Kubernetes worker is itself a Docker container.
+
+Therefore:
+
+```text
+Host GPU
+   ↓
+Docker
+   ↓
+kind node container
+   ↓
+containerd
+   ↓
+NVIDIA runtime
+   ↓
+Kubernetes Pod
+```
+
+The kind node image must contain the required NVIDIA components.
+
+---
+
+# 7. Create kind cluster
+
+Example cluster:
+
+```bash
+kind create cluster \
+  --name rag-lab \
+  --config kind-gpu.yaml
+```
+
+Example `kind-gpu.yaml`:
+
+```yaml
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+
+name: rag-lab
+
+nodes:
+  - role: control-plane
+
+  - role: worker
+
+  - role: worker
+```
+
+Check:
+
+```bash
+kubectl get nodes -o wide
+```
+
+Expected:
+
+```text
+NAME                    STATUS   ROLES
+rag-lab-control-plane   Ready    control-plane
+rag-lab-worker          Ready    <none>
+rag-lab-worker2         Ready    <none>
+```
+
+---
+
+# 8. Verify containerd inside kind node
+
+Check:
+
+```bash
+docker exec rag-lab-worker containerd --version
+```
+
+and:
+
+```bash
+docker exec rag-lab-worker2 containerd --version
+```
+
+Example:
+
+```text
+containerd github.com/containerd/containerd/v2 v2.3.1
+```
+
+Check processes:
+
+```bash
+docker exec rag-lab-worker ps aux | grep containerd
+```
+
+---
+
+# 9. Verify NVIDIA runtime inside kind nodes
+
+Run:
+
+```bash
+docker exec rag-lab-worker nvidia-container-runtime --version
+```
+
+and:
+
+```bash
+docker exec rag-lab-worker2 nvidia-container-runtime --version
+```
+
+Expected:
+
+```text
+NVIDIA Container Runtime version 1.20.0
+```
+
+Also:
+
+```bash
+docker exec rag-lab-worker nvidia-ctk cdi list
+```
+
+and:
+
+```bash
+docker exec rag-lab-worker2 nvidia-ctk cdi list
+```
+
+Expected:
+
+```text
+Found 3 CDI devices
+```
+
+---
+
+# 10. Configure containerd NVIDIA runtime
+
+Back up the configuration first.
+
+```bash
+docker exec rag-lab-worker \
+  cp /etc/containerd/config.toml /etc/containerd/config.toml.backup
+```
+
+For worker2:
+
+```bash
+docker exec rag-lab-worker2 \
+  cp /etc/containerd/config.toml /etc/containerd/config.toml.backup
+```
+
+Add the NVIDIA runtime:
+
+```bash
+docker exec rag-lab-worker bash -c '
+cat >> /etc/containerd/config.toml <<EOF
+
+[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.nvidia]
+  runtime_type = "io.containerd.runc.v2"
+
+  [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.nvidia.options]
+    BinaryName = "/usr/bin/nvidia-container-runtime"
+EOF
+'
+```
+
+Repeat for worker2:
+
+```bash
+docker exec rag-lab-worker2 bash -c '
+cat >> /etc/containerd/config.toml <<EOF
+
+[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.nvidia]
+  runtime_type = "io.containerd.runc.v2"
+
+  [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.nvidia.options]
+    BinaryName = "/usr/bin/nvidia-container-runtime"
+EOF
+'
+```
+
+Verify:
+
+```bash
+docker exec rag-lab-worker \
+  grep -A8 -B2 'runtimes.nvidia' /etc/containerd/config.toml
+```
+
+And worker2:
+
+```bash
+docker exec rag-lab-worker2 \
+  grep -A8 -B2 'runtimes.nvidia' /etc/containerd/config.toml
+```
+
+---
+
+# 11. Restart containerd
+
+```bash
+docker exec rag-lab-worker systemctl restart containerd
+docker exec rag-lab-worker2 systemctl restart containerd
+```
+
+Check:
+
+```bash
+docker exec rag-lab-worker pidof containerd
+docker exec rag-lab-worker2 pidof containerd
+```
+
+---
+
+# 12. Verify CRI sees NVIDIA runtime
+
+Run:
+
+```bash
+docker exec rag-lab-worker \
+  crictl info 2>/dev/null | grep -A35 '"nvidia"'
+```
+
+And:
+
+```bash
+docker exec rag-lab-worker2 \
+  crictl info 2>/dev/null | grep -A35 '"nvidia"'
+```
+
+Expected:
+
+```text
+"nvidia": {
+    ...
+    "options": {
+        "BinaryName": "/usr/bin/nvidia-container-runtime"
+    },
+    ...
+    "runtimeType": "io.containerd.runc.v2"
+}
+```
+
+This proves:
+
+```text
+containerd
+   ↓
+CRI
+   ↓
+nvidia runtime
+```
+
+is configured.
+
+---
+
+# 13. Create Kubernetes RuntimeClass
+
+Check first:
+
+```bash
+kubectl get runtimeclass
+```
+
+Create:
+
+```bash
+cat <<'EOF' | kubectl apply -f -
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: nvidia
+handler: nvidia
+EOF
+```
+
+Verify:
+
+```bash
+kubectl get runtimeclass
+```
+
+Expected:
+
+```text
+NAME     HANDLER
+nvidia   nvidia
+```
+
+Detailed:
+
+```bash
+kubectl get runtimeclass nvidia -o yaml
+```
+
+Expected:
+
+```yaml
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: nvidia
+handler: nvidia
+```
+
+Important:
+
+```text
+RuntimeClass name = nvidia
+handler = nvidia
+```
+
+The handler must match the containerd runtime name.
+
+---
+
+# 14. Deploy NVIDIA Device Plugin
+
+Deploy the NVIDIA Kubernetes device plugin.
+
+Example:
+
+```bash
+kubectl apply -f https://raw.githubusercontent.com/NVIDIA/k8s-device-plugin/v0.18.2/deployments/static/nvidia-device-plugin.yml
+```
+
+Check:
+
+```bash
+kubectl get daemonset -n kube-system | grep -i nvidia
+```
+
+Check pods:
+
+```bash
+kubectl get pods -n kube-system -o wide | grep -i nvidia
+```
+
+---
+
+# 15. Important kind-specific fix
+
+In this environment the device plugin may fail with:
+
+```text
+Failed to initialize NVML: Unknown Error
+```
+
+The device plugin itself must use the NVIDIA runtime.
+
+Patch the DaemonSet:
+
+```bash
+kubectl patch daemonset nvidia-device-plugin-daemonset \
+  -n kube-system \
+  --type='strategic' \
+  -p '{"spec":{"template":{"spec":{"runtimeClassName":"nvidia"}}}}'
+```
+
+Verify:
+
+```bash
+kubectl get daemonset \
+  -n kube-system \
+  nvidia-device-plugin-daemonset \
+  -o yaml | grep -A3 -B3 runtimeClassName
+```
+
+Expected:
+
+```yaml
+runtimeClassName: nvidia
+```
+
+Restart:
+
+```bash
+kubectl rollout restart daemonset \
+  nvidia-device-plugin-daemonset \
+  -n kube-system
+```
+
+Wait:
+
+```bash
+kubectl rollout status daemonset \
+  nvidia-device-plugin-daemonset \
+  -n kube-system
+```
+
+Expected:
+
+```text
+daemon set "nvidia-device-plugin-daemonset" successfully rolled out
+```
+
+---
+
+# 16. Verify device plugin
+
+```bash
+kubectl get pods -n kube-system -o wide | grep nvidia
+```
+
+Expected:
+
+```text
+nvidia-device-plugin-daemonset-xxxxx   1/1   Running
+nvidia-device-plugin-daemonset-yyyyy   1/1   Running
+```
+
+Check RuntimeClass:
+
+```bash
+kubectl get pod \
+  -n kube-system \
+  nvidia-device-plugin-daemonset-xxxxx \
+  -o jsonpath='{.spec.runtimeClassName}{"\n"}'
+```
+
+Expected:
+
+```text
+nvidia
+```
+
+---
+
+# 17. Verify GPU appears on Kubernetes nodes
+
+```bash
+kubectl describe node rag-lab-worker | grep -A15 -E "Capacity:|Allocatable:"
+```
+
+Expected:
+
+```text
+Capacity:
+  nvidia.com/gpu:     1
+
+Allocatable:
+  nvidia.com/gpu:     1
+```
+
+Worker2:
+
+```bash
+kubectl describe node rag-lab-worker2 | grep -A15 -E "Capacity:|Allocatable:"
+```
+
+Expected:
+
+```text
+Capacity:
+  nvidia.com/gpu:     1
+
+Allocatable:
+  nvidia.com/gpu:     1
+```
+
+---
+
+# 18. Correct JSONPath command
+
+GPU resource names contain `/` and `.`.
+
+Use:
+
+```bash
+kubectl get node rag-lab-worker \
+  -o jsonpath='{.status.capacity.nvidia\.com/gpu}{"\n"}'
+```
+
+Expected:
+
+```text
+1
+```
+
+Worker2:
+
+```bash
+kubectl get node rag-lab-worker2 \
+  -o jsonpath='{.status.capacity.nvidia\.com/gpu}{"\n"}'
+```
+
+Expected:
+
+```text
+1
+```
+
+Allocatable:
+
+```bash
+kubectl get node rag-lab-worker \
+  -o jsonpath='{.status.allocatable.nvidia\.com/gpu}{"\n"}'
+```
+
+```bash
+kubectl get node rag-lab-worker2 \
+  -o jsonpath='{.status.allocatable.nvidia\.com/gpu}{"\n"}'
+```
+
+Expected:
+
+```text
+1
+1
+```
+
+---
+
+# 19. Why this JSONPath fails
+
+This does not work reliably:
+
+```bash
+kubectl get node rag-lab-worker \
+  -o jsonpath='{.status.capacity["nvidia.com/gpu"]}'
+```
+
+It can produce:
+
+```text
+invalid array index "nvidia.com/gpu"
+```
+
+Use escaped dots instead:
+
+```bash
+.status.capacity.nvidia\.com/gpu
+```
+
+---
+
+# 20. GPU Test Pod
+
+Create a basic GPU test:
+
+```bash
+cat <<'EOF' | kubectl apply -f -
+apiVersion: v1
+kind: Pod
+metadata:
+  name: gpu-test
+spec:
+  runtimeClassName: nvidia
+  restartPolicy: Never
+  containers:
+    - name: cuda
+      image: nvidia/cuda:12.9.1-base-ubuntu24.04
+      command:
+        - nvidia-smi
+      resources:
+        limits:
+          nvidia.com/gpu: 1
+EOF
+```
+
+Check:
+
+```bash
+kubectl get pod gpu-test -o wide
+```
+
+Expected:
+
+```text
+gpu-test   0/1   Completed
+```
+
+Completed is correct because:
+
+```text
+nvidia-smi
+   ↓
+prints GPU information
+   ↓
+process exits
+   ↓
+Pod becomes Completed
+```
+
+Get output:
+
+```bash
+kubectl logs gpu-test
+```
+
+Expected:
+
+```text
+NVIDIA-SMI
+Driver Version
+CUDA Version
+NVIDIA GeForce RTX 3050
+6144MiB
+```
+
+---
+
+# 21. Verify actual GPU
+
+Example:
+
+```text
+GPU 0
+NVIDIA GeForce RTX 3050
+6144 MiB
+```
+
+This proves the complete chain works:
+
+```text
+Kubernetes Pod
+      ↓
+RuntimeClass
+      ↓
+containerd
+      ↓
+NVIDIA Container Runtime
+      ↓
+NVIDIA Driver
+      ↓
+RTX 3050
+```
+
+---
+
+# 22. Real GPU Scheduling Test
+
+A simple `nvidia-smi` test exits immediately.
+
+For scheduling tests, keep the pod alive.
+
+Create first GPU workload:
+
+```bash
+kubectl run gpu-hold-1 \
+  --image=nvidia/cuda:12.9.1-base-ubuntu24.04 \
+  --restart=Never \
+  --overrides='
+{
+  "spec": {
+    "runtimeClassName": "nvidia",
+    "containers": [{
+      "name": "cuda",
+      "image": "nvidia/cuda:12.9.1-base-ubuntu24.04",
+      "command": ["bash", "-c", "nvidia-smi && sleep 600"],
+      "resources": {
+        "limits": {
+          "nvidia.com/gpu": "1"
+        }
+      }
+    }]
+  }
+}'
+```
+
+Create second:
+
+```bash
+kubectl run gpu-hold-2 \
+  --image=nvidia/cuda:12.9.1-base-ubuntu24.04 \
+  --restart=Never \
+  --overrides='
+{
+  "spec": {
+    "runtimeClassName": "nvidia",
+    "containers": [{
+      "name": "cuda",
+      "image": "nvidia/cuda:12.9.1-base-ubuntu24.04",
+      "command": ["bash", "-c", "nvidia-smi && sleep 600"],
+      "resources": {
+        "limits": {
+          "nvidia.com/gpu": "1"
+        }
+      }
+    }]
+  }
+}'
+```
+
+Check:
+
+```bash
+kubectl get pods -o wide | grep gpu-hold
+```
+
+Expected:
+
+```text
+gpu-hold-1   1/1   Running   ...   rag-lab-worker
+gpu-hold-2   1/1   Running   ...   rag-lab-worker2
+```
+
+This demonstrates real GPU scheduling.
+
+---
+
+# 23. Check GPU allocation
+
+Worker:
+
+```bash
+kubectl describe node rag-lab-worker \
+  | grep -A10 "Allocated resources:"
+```
+
+Expected:
+
+```text
+nvidia.com/gpu     1     1
+```
+
+Worker2:
+
+```bash
+kubectl describe node rag-lab-worker2 \
+  | grep -A10 "Allocated resources:"
+```
+
+Expected:
+
+```text
+nvidia.com/gpu     1     1
+```
+
+Meaning:
+
+```text
+Worker:
+GPU capacity = 1
+GPU allocated = 1
+
+Worker2:
+GPU capacity = 1
+GPU allocated = 1
+```
+
+---
+
+# 24. Troubleshooting Flow
+
+Always troubleshoot from bottom to top.
+
+```text
+1. Physical GPU
+       ↓
+2. NVIDIA Driver
+       ↓
+3. Docker GPU
+       ↓
+4. NVIDIA Container Toolkit
+       ↓
+5. kind node
+       ↓
+6. containerd
+       ↓
+7. NVIDIA runtime
+       ↓
+8. RuntimeClass
+       ↓
+9. Device Plugin
+       ↓
+10. nvidia.com/gpu
+       ↓
+11. GPU Pod
+       ↓
+12. Kubernetes scheduling
+```
+
+Do not start with Kubernetes if the host GPU is broken.
+
+---
+
+# 25. Troubleshooting: Host GPU
+
+Run:
+
+```bash
+nvidia-smi
+```
+
+If this fails:
+
+```text
+NVIDIA-SMI has failed
+```
+
+Check:
+
+```bash
+lsmod | grep nvidia
+```
+
+```bash
+lspci | grep -i nvidia
+```
+
+```bash
+cat /proc/driver/nvidia/version
+```
+
+Check driver:
+
+```bash
+nvidia-smi
+```
+
+Fix the host driver first.
+
+---
+
+# 26. Troubleshooting: Docker GPU
+
+Run:
+
+```bash
+docker run --rm \
+  --runtime=nvidia \
+  nvidia/cuda:12.9.1-base-ubuntu24.04 \
+  nvidia-smi
+```
+
+If this fails, Kubernetes is not the problem yet.
+
+Check:
+
+```bash
+docker info | grep -i runtime
+```
+
+Check:
+
+```bash
+nvidia-container-runtime --version
+```
+
+Check:
+
+```bash
+nvidia-ctk cdi list
+```
+
+---
+
+# 27. Troubleshooting: containerd runtime
+
+Inside worker:
+
+```bash
+docker exec rag-lab-worker \
+  crictl info 2>/dev/null | grep -A35 '"nvidia"'
+```
+
+You need:
+
+```text
+"BinaryName": "/usr/bin/nvidia-container-runtime"
+```
+
+If NVIDIA runtime is missing:
+
+```bash
+grep -A8 -B2 'runtimes.nvidia' \
+  /etc/containerd/config.toml
+```
+
+Inside node:
+
+```bash
+docker exec rag-lab-worker \
+  grep -A8 -B2 'runtimes.nvidia' \
+  /etc/containerd/config.toml
+```
+
+Then:
+
+```bash
+docker exec rag-lab-worker \
+  systemctl restart containerd
+```
+
+---
+
+# 28. Troubleshooting: RuntimeClass
+
+Check:
+
+```bash
+kubectl get runtimeclass
+```
+
+Need:
+
+```text
+nvidia
+```
+
+Check:
+
+```bash
+kubectl get runtimeclass nvidia -o yaml
+```
+
+Need:
+
+```yaml
+handler: nvidia
+```
+
+Check the pod:
+
+```bash
+kubectl get pod <pod-name> \
+  -o jsonpath='{.spec.runtimeClassName}{"\n"}'
+```
+
+Expected:
+
+```text
+nvidia
+```
+
+---
+
+# 29. Troubleshooting: Device Plugin CrashLoopBackOff
+
+Check:
+
+```bash
+kubectl get pods -n kube-system | grep nvidia
+```
+
+If:
+
+```text
+CrashLoopBackOff
+```
+
+check logs:
+
+```bash
+kubectl logs \
+  -n kube-system \
+  <nvidia-device-plugin-pod> \
+  --previous
+```
+
+A critical error is:
+
+```text
+Failed to initialize NVML: Unknown Error
+```
+
+The NVIDIA device plugin needs access to the NVIDIA runtime.
+
+Check:
+
+```bash
+kubectl get pod \
+  -n kube-system \
+  <device-plugin-pod> \
+  -o jsonpath='{.spec.runtimeClassName}{"\n"}'
+```
+
+Expected:
+
+```text
+nvidia
+```
+
+If missing, patch the DaemonSet:
+
+```bash
+kubectl patch daemonset nvidia-device-plugin-daemonset \
+  -n kube-system \
+  --type='strategic' \
+  -p '{"spec":{"template":{"spec":{"runtimeClassName":"nvidia"}}}}'
+```
+
+Then:
+
+```bash
+kubectl rollout restart daemonset \
+  nvidia-device-plugin-daemonset \
+  -n kube-system
+```
+
+Check:
+
+```bash
+kubectl rollout status daemonset \
+  nvidia-device-plugin-daemonset \
+  -n kube-system
+```
+
+---
+
+# 30. Troubleshooting: GPU not visible on node
+
+Run:
+
+```bash
+kubectl describe node rag-lab-worker \
+  | grep -A15 -E "Capacity:|Allocatable:"
+```
+
+If you do not see:
+
+```text
+nvidia.com/gpu: 1
+```
+
+check device plugin:
+
+```bash
+kubectl get pods -n kube-system -o wide | grep nvidia
+```
+
+Then:
+
+```bash
+kubectl logs -n kube-system <device-plugin-pod>
+```
+
+Also check:
+
+```bash
+nvidia-ctk cdi list
+```
+
+inside the kind worker:
+
+```bash
+docker exec rag-lab-worker nvidia-ctk cdi list
+```
+
+---
+
+# 31. Troubleshooting: Pod Pending
+
+Run:
+
+```bash
+kubectl describe pod <pod-name>
+```
+
+Look at:
+
+```text
+Events:
+```
+
+If you see:
+
+```text
+Insufficient nvidia.com/gpu
+```
+
+the requested GPU is already allocated.
+
+Check:
+
+```bash
+kubectl describe node rag-lab-worker \
+  | grep -A10 "Allocated resources:"
+```
+
+and:
+
+```bash
+kubectl describe node rag-lab-worker2 \
+  | grep -A10 "Allocated resources:"
+```
+
+---
+
+# 32. Troubleshooting: Pod ContainerCreating
+
+Run:
+
+```bash
+kubectl describe pod <pod-name>
+```
+
+Look at Events.
+
+Then:
+
+```bash
+kubectl get pod <pod-name> -o wide
+```
+
+Check container runtime:
+
+```bash
+kubectl get pod <pod-name> \
+  -o jsonpath='{.status.containerStatuses[0].containerID}{"\n"}'
+```
+
+On the node:
+
+```bash
+docker exec <kind-node> crictl ps -a
+```
+
+---
+
+# 33. Troubleshooting: GPU pod starts but nvidia-smi fails
+
+Check:
+
+```bash
+kubectl logs <pod-name>
+```
+
+Then verify RuntimeClass:
+
+```bash
+kubectl get pod <pod-name> \
+  -o jsonpath='{.spec.runtimeClassName}{"\n"}'
+```
+
+Expected:
+
+```text
+nvidia
+```
+
+Verify containerd:
+
+```bash
+docker exec <kind-node> \
+  crictl info 2>/dev/null | grep -A35 '"nvidia"'
+```
+
+Verify NVIDIA runtime:
+
+```bash
+docker exec <kind-node> \
+  nvidia-container-runtime --version
+```
+
+Verify CDI:
+
+```bash
+docker exec <kind-node> \
+  nvidia-ctk cdi list
+```
+
+---
+
+# 34. Troubleshooting: Pod completed
+
+This is not necessarily an error.
+
+If the command is:
+
+```bash
+nvidia-smi
+```
+
+then:
+
+```text
+nvidia-smi
+   ↓
+exit 0
+   ↓
+container exits
+   ↓
+Pod = Completed
+```
+
+Check:
+
+```bash
+kubectl logs <pod-name>
+```
+
+If NVIDIA information is displayed, the GPU test succeeded.
+
+---
+
+# 35. Check all GPU resources
+
+```bash
+kubectl get nodes
+```
+
+Then:
+
+```bash
+kubectl describe node rag-lab-worker | grep nvidia
+```
+
+```bash
+kubectl describe node rag-lab-worker2 | grep nvidia
+```
+
+Quick check:
+
+```bash
+kubectl get nodes -o custom-columns=\
+NAME:.metadata.name,\
+GPU:.status.capacity.nvidia\.com/gpu,\
+ALLOCATABLE_GPU:.status.allocatable.nvidia\.com/gpu
+```
+
+Expected:
+
+```text
+NAME                    GPU   ALLOCATABLE_GPU
+rag-lab-control-plane   <none> <none>
+rag-lab-worker          1      1
+rag-lab-worker2         1      1
+```
+
+---
+
+# 36. Check where GPU pods are running
+
+```bash
+kubectl get pods -A -o wide | grep -i gpu
+```
+
+For specific pods:
+
+```bash
+kubectl get pod gpu-hold-1 -o wide
+kubectl get pod gpu-hold-2 -o wide
+```
+
+---
+
+# 37. Verify GPU from inside a running pod
+
+```bash
+kubectl exec -it gpu-hold-1 -- nvidia-smi
+```
+
+And:
+
+```bash
+kubectl exec -it gpu-hold-2 -- nvidia-smi
+```
+
+You should see:
+
+```text
+NVIDIA GeForce RTX 3050
+Memory: 6144 MiB
+```
+
+---
+
+# 38. Verify node-level GPU usage
+
+Inside the kind node:
+
+```bash
+docker exec rag-lab-worker nvidia-smi
+```
+
+Worker2:
+
+```bash
+docker exec rag-lab-worker2 nvidia-smi
+```
+
+This confirms the GPU is accessible from the kind node.
+
+---
+
+# 39. Check Kubernetes events
+
+```bash
+kubectl get events -A --sort-by=.lastTimestamp
+```
+
+For a specific namespace:
+
+```bash
+kubectl get events \
+  -n kube-system \
+  --sort-by=.lastTimestamp
+```
+
+---
+
+# 40. Check kubelet
+
+Inside node:
+
+```bash
+docker exec rag-lab-worker \
+  systemctl status kubelet
+```
+
+Logs:
+
+```bash
+docker exec rag-lab-worker \
+  journalctl -u kubelet --no-pager -n 100
+```
+
+Search GPU-related errors:
+
+```bash
+docker exec rag-lab-worker \
+  journalctl -u kubelet --no-pager | grep -i -E "nvidia|gpu|device"
+```
+
+---
+
+# 41. Check containerd logs
+
+```bash
+docker exec rag-lab-worker \
+  journalctl -u containerd --no-pager -n 100
+```
+
+Search NVIDIA:
+
+```bash
+docker exec rag-lab-worker \
+  journalctl -u containerd --no-pager | grep -i nvidia
+```
+
+---
+
+# 42. Check device plugin logs
+
+```bash
+kubectl logs \
+  -n kube-system \
+  -l name=nvidia-device-plugin-ds \
+  --tail=100
+```
+
+If labels differ:
+
+```bash
+kubectl get pods -n kube-system --show-labels | grep nvidia
+```
+
+---
+
+# 43. Useful complete diagnostic script
+
+Run:
+
+```bash
+echo "===== HOST ====="
+nvidia-smi
+
+echo
+echo "===== DOCKER ====="
+docker info | grep -i -A5 runtime
+
+echo
+echo "===== NVIDIA RUNTIME ====="
+nvidia-container-runtime --version
+
+echo
+echo "===== CDI ====="
+nvidia-ctk cdi list
+
+echo
+echo "===== KUBERNETES ====="
+kubectl get nodes
+
+echo
+echo "===== RUNTIMECLASS ====="
+kubectl get runtimeclass
+
+echo
+echo "===== NVIDIA DEVICE PLUGIN ====="
+kubectl get pods -n kube-system -o wide | grep nvidia
+
+echo
+echo "===== GPU RESOURCES ====="
+kubectl get nodes -o custom-columns=NAME:.metadata.name,GPU:.status.capacity.nvidia\.com/gpu,ALLOCATABLE:.status.allocatable.nvidia\.com/gpu
+
+echo
+echo "===== GPU PODS ====="
+kubectl get pods -A -o wide | grep -i gpu
+```
+
+---
+
+# 44. Final health checklist
+
+The installation is healthy when all of these are true:
+
+```text
+[✓] nvidia-smi works on host
+
+[✓] Docker can run NVIDIA CUDA container
+
+[✓] nvidia-container-runtime exists
+
+[✓] nvidia-ctk cdi list shows GPU devices
+
+[✓] containerd has NVIDIA runtime
+
+[✓] crictl sees NVIDIA runtime
+
+[✓] RuntimeClass "nvidia" exists
+
+[✓] Device Plugin is Running
+
+[✓] Device Plugin uses RuntimeClass nvidia
+
+[✓] Worker reports nvidia.com/gpu: 1
+
+[✓] Worker2 reports nvidia.com/gpu: 1
+
+[✓] GPU test pod can run nvidia-smi
+
+[✓] GPU workload can be scheduled
+
+[✓] Two GPU workloads can run simultaneously
+```
+
+---
+
+# 45. Current successful configuration
+
+For the tested environment:
+
+```text
+Host OS:
+Debian GNU/Linux 13 (trixie)
+
+Kernel:
+7.0.0-28-generic
+
+GPU:
+NVIDIA GeForce RTX 3050
+
+GPU Memory:
+6144 MiB
+
+NVIDIA Driver:
+595.84
+
+CUDA reported by driver:
+13.2
+
+NVIDIA Container Runtime:
+1.20.0
+
+containerd:
+2.3.1
+
+NVIDIA Kubernetes Device Plugin:
+v0.18.2
+```
+
+Kubernetes nodes:
+
+```text
+rag-lab-control-plane
+    GPU: none
+
+rag-lab-worker
+    GPU: 1
+
+rag-lab-worker2
+    GPU: 1
+```
+
+Successful test:
+
+```text
+gpu-hold-1
+    ↓
+rag-lab-worker
+    ↓
+GPU 1
+    ↓
+Running
+
+gpu-hold-2
+    ↓
+rag-lab-worker2
+    ↓
+GPU 1
+    ↓
+Running
+```
+
+Therefore the complete GPU path is working:
+
+```text
+RTX 3050
+   ↓
+NVIDIA Driver
+   ↓
+NVIDIA Container Toolkit
+   ↓
+Docker
+   ↓
+kind node
+   ↓
+containerd
+   ↓
+NVIDIA Container Runtime
+   ↓
+RuntimeClass "nvidia"
+   ↓
+NVIDIA Device Plugin
+   ↓
+nvidia.com/gpu
+   ↓
+Kubernetes Scheduler
+   ↓
+GPU Pod
+   ↓
+nvidia-smi
+```
+
+---
+
+# 46. Cleanup test workloads
+
+Delete the test pods:
+
+```bash
+kubectl delete pod gpu-test --ignore-not-found
+kubectl delete pod gpu-test-1 --ignore-not-found
+kubectl delete pod gpu-test-2 --ignore-not-found
+kubectl delete pod gpu-hold-1 --ignore-not-found
+kubectl delete pod gpu-hold-2 --ignore-not-found
+```
+
+Verify:
+
+```bash
+kubectl get pods -A -o wide | grep -i gpu
+```
+
+---
+
+# 47. Important concept: GPU scheduling
+
+Kubernetes sees:
+
+```text
+nvidia.com/gpu: 1
+```
+
+as a discrete extended resource.
+
+For example:
+
+```yaml
+resources:
+  limits:
+    nvidia.com/gpu: 1
+```
+
+means:
+
+```text
+Give this pod one GPU.
+```
+
+It does not mean:
+
+```text
+Give this pod 10% GPU.
+```
+
+or:
+
+```text
+Give this pod 2 GB GPU memory.
+```
+
+With the current configuration:
+
+```text
+GPU 1 → Pod 1
+GPU 2 → Pod 2
+```
+
+For GPU sharing, NVIDIA time-slicing or another sharing mechanism must be configured.
+
+---
+
+# 48. Recommended troubleshooting order
+
+When something breaks, use this exact order:
+
+```text
+1. nvidia-smi
+       ↓
+2. Docker GPU test
+       ↓
+3. nvidia-container-runtime
+       ↓
+4. nvidia-ctk cdi list
+       ↓
+5. kind node GPU visibility
+       ↓
+6. containerd NVIDIA runtime
+       ↓
+7. crictl info
+       ↓
+8. RuntimeClass
+       ↓
+9. Device Plugin
+       ↓
+10. nvidia.com/gpu on Node
+       ↓
+11. GPU test Pod
+       ↓
+12. GPU scheduling
+```
+
+This prevents troubleshooting Kubernetes components when the real problem is the NVIDIA driver or container runtime.
